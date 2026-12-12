@@ -710,6 +710,16 @@ app.post('/api/wishes', authenticateToken, async (req, res) => {
       await connection.rollback();
       return res.status(403).json({ error: 'Board does not belong to the authenticated user' });
     }
+    if (category_id) {
+      const [categoryRows] = await connection.query(
+        'SELECT id FROM categories WHERE id = ? AND user_id = ?',
+        [category_id, req.user.id]
+      );
+      if (categoryRows.length === 0) {
+        await connection.rollback();
+        return res.status(400).json({ error: 'Category does not belong to the authenticated user' });
+      }
+    }
 
     const [wishResult] = await connection.query(
       `INSERT INTO wishes (board_id, category_id, title, product_url, image_url, price, expected_date, priority, quantity, description)
@@ -721,7 +731,7 @@ app.post('/api/wishes', authenticateToken, async (req, res) => {
         product_url || null,
         image_url || 'https://images.unsplash.com/photo-1549298916-b41d501d3772',
         price || 0.00,
-        expected_date || null,
+        normalizeDate(expected_date),
         priority || 'Want it',
         quantity || 1,
         description || null
