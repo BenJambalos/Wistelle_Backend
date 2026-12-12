@@ -604,11 +604,46 @@ app.post('/api/categories', authenticateToken, async (req, res) => {
 // PUT /api/categories/:id
 app.put('/api/categories/:id', authenticateToken, async (req, res) => {
   try {
-    const { name, color_hex } = req.body;
-    await pool.query(
-      'UPDATE categories SET name = ?, color_hex = ? WHERE id = ? AND user_id = ?',
-      [name, color_hex || '#5B50D6', req.params.id, req.user.id]
+    const categoryId = Number(req.params.id);
+    if (!Number.isInteger(categoryId) || categoryId < 1) {
+      return res.status(400).json({ error: 'Invalid category ID' });
+    }
+
+    const body = req.body || {};
+    const updates = [];
+    const values = [];
+    if (body.name !== undefined) {
+      if (typeof body.name !== 'string' || !body.name.trim()) {
+        return res.status(400).json({ error: 'Category name required' });
+      }
+      updates.push('name = ?');
+      values.push(body.name.trim());
+    }
+    if (body.color_hex !== undefined) {
+      if (typeof body.color_hex !== 'string' || !body.color_hex.trim()) {
+        return res.status(400).json({ error: 'Category color required' });
+      }
+      updates.push('color_hex = ?');
+      values.push(body.color_hex.trim());
+    }
+    if (updates.length === 0) {
+      return res.status(400).json({ error: 'No category changes provided' });
+    }
+
+    values.push(categoryId, req.user.id);
+    const [result] = await pool.query(
+      `UPDATE categories SET ${updates.join(', ')} WHERE id = ? AND user_id = ?`,
+      values
     );
+    if (result.affectedRows === 0) {
+      const [categories] = await pool.query(
+        'SELECT id FROM categories WHERE id = ? AND user_id = ?',
+        [categoryId, req.user.id]
+      );
+      if (categories.length === 0) {
+        return res.status(404).json({ error: 'Category not found for this user' });
+      }
+    }
     res.json({ message: 'Category updated' });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -617,17 +652,22 @@ app.put('/api/categories/:id', authenticateToken, async (req, res) => {
 
 // DELETE /api/categories/:id
 app.delete('/api/categories/:id', authenticateToken, async (req, res) => {
-  const connection = await pool.getConnection();
+  let connection;
   try {
-    const { reallocate_category_id } = req.body;
     const categoryId = Number(req.params.id);
     if (!Number.isInteger(categoryId) || categoryId < 1) {
       return res.status(400).json({ error: 'Invalid category ID' });
     }
 
+    const reallocateCategoryId = req.body?.reallocate_category_id;
+    const hasReallocationTarget =
+      reallocateCategoryId !== undefined &&
+      reallocateCategoryId !== null &&
+      reallocateCategoryId !== '';
+    connection = await pool.getConnection();
     await connection.beginTransaction();
     const [categories] = await connection.query(
-      'SELECT id, is_default FROM categories WHERE id = ? AND user_id = ? FOR UPDATE',
+      'SELECT id FROM categories WHERE id = ? AND user_id = ? FOR UPDATE',
       [categoryId, req.user.id]
     );
     if (categories.length === 0) {
@@ -635,14 +675,15 @@ app.delete('/api/categories/:id', authenticateToken, async (req, res) => {
       return res.status(404).json({ error: 'Category not found for this user' });
     }
 
-    let targetCategoryId = reallocate_category_id ? Number(reallocate_category_id) : null;
-    if (targetCategoryId !== null) {
+    let targetCategoryId = null;
+    if (hasReallocationTarget) {
+      targetCategoryId = Number(reallocateCategoryId);
       if (!Number.isInteger(targetCategoryId) || targetCategoryId === categoryId) {
         await connection.rollback();
         return res.status(400).json({ error: 'Choose a different valid category for the wishes' });
       }
       const [targets] = await connection.query(
-        'SELECT id FROM categories WHERE id = ? AND user_id = ?',
+        'SELECT id FROM categories WHERE id = ? AND user_id = ? FOR UPDATE',
         [targetCategoryId, req.user.id]
       );
       if (targets.length === 0) {
@@ -679,11 +720,11 @@ app.delete('/api/categories/:id', authenticateToken, async (req, res) => {
     await connection.commit();
     res.json({ message: 'Category deleted successfully' });
   } catch (err) {
-    await connection.rollback();
+    if (connection) await connection.rollback();
     console.error('Category deletion failed:', err);
     res.status(500).json({ error: err.message });
   } finally {
-    connection.release();
+    connection?.release();
   }
 });
 
@@ -884,6 +925,10 @@ app.delete('/api/wishes/:id', authenticateToken, async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
+});
+
+app.use('/api', (req, res) => {
+  res.status(404).json({ error: `API endpoint not found: ${req.method} ${req.path}` });
 });
 
 // Start Server
