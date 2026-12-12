@@ -10,11 +10,23 @@ const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'wishtelle_jwt_secret_key_2026';
 
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
 
 // MySQL Database Connection Pool (Configured for Railway MySQL)
 const dbConfig = process.env.DATABASE_URL
-  ? { uri: process.env.DATABASE_URL }
+  ? (() => {
+      const url = new URL(process.env.DATABASE_URL);
+      return {
+        host: url.hostname,
+        port: Number(url.port || 3306),
+        user: decodeURIComponent(url.username),
+        password: decodeURIComponent(url.password),
+        database: url.pathname.replace(/^\//, ''),
+        waitForConnections: true,
+        connectionLimit: 10,
+        queueLimit: 0
+      };
+    })()
   : {
       host: process.env.MYSQLHOST || process.env.DB_HOST || 'localhost',
       user: process.env.MYSQLUSER || process.env.DB_USER || 'root',
@@ -41,6 +53,15 @@ const authenticateToken = (req, res, next) => {
   });
 };
 
+const normalizeDate = (value) => {
+  if (!value) return null;
+  const iso = String(value).match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const us = String(value).match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (us) return `${us[3]}-${us[1].padStart(2, '0')}-${us[2].padStart(2, '0')}`;
+  return null;
+};
+
 // Health Check Endpoint
 app.get('/health', async (req, res) => {
   try {
@@ -53,7 +74,7 @@ app.get('/health', async (req, res) => {
 
 // ================= AUTHENTICATION ENDPOINTS =================
 
-// POST /api/auth/register
+// POST /api/auth/register (Multi-step setup backend)
 app.post('/api/auth/register', async (req, res) => {
   const connection = await pool.getConnection();
   try {
@@ -68,6 +89,7 @@ app.post('/api/auth/register', async (req, res) => {
       return res.status(400).json({ error: 'Missing required account fields' });
     }
 
+    // Check existing email / username
     const [existing] = await connection.query(
       'SELECT id FROM users WHERE email = ? OR username = ?',
       [email, username]
@@ -80,11 +102,12 @@ app.post('/api/auth/register', async (req, res) => {
     const [userResult] = await connection.query(
       `INSERT INTO users (first_name, last_name, email, password_hash, username, birthday, location, bio)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [first_name, last_name, email, hashedPassword, username, birthday || null, location || 'Calapan', bio || null]
+      [first_name, last_name, email, hashedPassword, username, normalizeDate(birthday), location || 'Calapan', bio || null]
     );
 
     const userId = userResult.insertId;
 
+    // Save Interests (Step 2)
     if (interests && Array.isArray(interests)) {
       for (const interest of interests) {
         await connection.query(
@@ -94,8 +117,9 @@ app.post('/api/auth/register', async (req, res) => {
       }
     }
 
+    // Save Gifting Cheat Sheet (Step 3)
     const cs = cheat_sheet || {};
-    await connection.query(
+    const [csResult] = await connection.query(
       `INSERT INTO user_cheat_sheet (user_id, shirt_size, shoe_size, shoe_size_unit, weight, height, favorite_colors, allergies)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       [
@@ -109,7 +133,17 @@ app.post('/api/auth/register', async (req, res) => {
         cs.allergies || ''
       ]
     );
+    if (Array.isArray(cs.custom_fields)) {
+      for (const field of cs.custom_fields) {
+        if (!field?.name || !field?.value) continue;
+        await connection.query(
+          'INSERT INTO cheat_sheet_custom_fields (cheat_sheet_id, field_name, field_value) VALUES (?, ?, ?)',
+          [csResult.insertId, String(field.name).trim(), String(field.value).trim()]
+        );
+      }
+    }
 
+    // Default categories
     const defaultCategories = ['Tech', 'Fashion', 'Home', 'Beauty', 'Gaming'];
     for (let i = 0; i < defaultCategories.length; i++) {
       await connection.query(
@@ -122,6 +156,7 @@ app.post('/api/auth/register', async (req, res) => {
       [userId, 'Uncategorized', defaultCategories.length + 1]
     );
 
+    // Default Board
     await connection.query(
       'INSERT INTO wishlist_boards (user_id, title, description) VALUES (?, ?, ?)',
       [userId, 'My Wishlist', 'My main wishlist board']
@@ -138,6 +173,7 @@ app.post('/api/auth/register', async (req, res) => {
     });
   } catch (err) {
     await connection.rollback();
+    console.error('Registration error:', err);
     res.status(500).json({ error: 'Registration failed', details: err.message });
   } finally {
     connection.release();
@@ -188,7 +224,40 @@ app.get('/api/auth/me', authenticateToken, async (req, res) => {
   try {
     const [users] = await pool.query('SELECT id, first_name, last_name, email, username, birthday, location, bio, avatar_url FROM users WHERE id = ?', [req.user.id]);
     if (users.length === 0) return res.status(404).json({ error: 'User not found' });
-    res.json(users[0]);
+    const user = users[0];
+    const [interests] = await pool.query('SELECT interest_name FROM user_interests WHERE user_id = ?', [req.user.id]);
+    const [cheatSheets] = await pool.query('SELECT * FROM user_cheat_sheet WHERE user_id = ?', [req.user.id]);
+    const [boardCount] = await pool.query('SELECT COUNT(*) AS count FROM wishlist_boards WHERE user_id = ?', [req.user.id]);
+    const [wishCount] = await pool.query(
+      'SELECT COUNT(w.id) AS count, COALESCE(SUM(w.views_count), 0) AS total_views FROM wishes w JOIN wishlist_boards b ON w.board_id = b.id WHERE b.user_id = ?',
+      [req.user.id]
+    );
+    const [receivedCount] = await pool.query(
+      `SELECT COUNT(*) AS count FROM wish_activity wa
+       JOIN wishes w ON w.id = wa.wish_id
+       JOIN wishlist_boards b ON b.id = w.board_id
+       WHERE b.user_id = ? AND wa.action_type = 'bought'`,
+      [req.user.id]
+    );
+    let cheatSheet = cheatSheets[0] || null;
+    if (cheatSheet) {
+      const [customFields] = await pool.query(
+        'SELECT id, field_name, field_value FROM cheat_sheet_custom_fields WHERE cheat_sheet_id = ?',
+        [cheatSheet.id]
+      );
+      cheatSheet.custom_fields = customFields;
+    }
+    res.json({
+      ...user,
+      interests: interests.map(i => i.interest_name),
+      cheat_sheet: cheatSheet,
+      stats: {
+        wishes: wishCount[0].count || 0,
+        views: wishCount[0].total_views || 0,
+        boards: boardCount[0].count || 0,
+        gifts_received: receivedCount[0].count || 0
+      }
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -196,7 +265,7 @@ app.get('/api/auth/me', authenticateToken, async (req, res) => {
 
 // ================= USER PROFILE & CHEAT SHEET ENDPOINTS =================
 
-// GET /api/users/:username
+// GET /api/users/:username (Public or Auth profile view)
 app.get('/api/users/:username', async (req, res) => {
   try {
     const { username } = req.params;
@@ -207,27 +276,153 @@ app.get('/api/users/:username', async (req, res) => {
     if (users.length === 0) return res.status(404).json({ error: 'User not found' });
 
     const user = users[0];
+
+    // Get Interests
     const [interests] = await pool.query('SELECT interest_name FROM user_interests WHERE user_id = ?', [user.id]);
+
+    // Get Cheat Sheet
     const [cheatSheets] = await pool.query('SELECT * FROM user_cheat_sheet WHERE user_id = ?', [user.id]);
+
+    // Get Stats
     const [boardCount] = await pool.query('SELECT COUNT(*) AS count FROM wishlist_boards WHERE user_id = ?', [user.id]);
     const [wishCount] = await pool.query(
       'SELECT COUNT(w.id) AS count, COALESCE(SUM(w.views_count), 0) AS total_views FROM wishes w JOIN wishlist_boards b ON w.board_id = b.id WHERE b.user_id = ?',
       [user.id]
     );
+    const [receivedCount] = await pool.query(
+      `SELECT COUNT(*) AS count FROM wish_activity wa
+       JOIN wishes w ON w.id = wa.wish_id
+       JOIN wishlist_boards b ON b.id = w.board_id
+       WHERE b.user_id = ? AND wa.action_type = 'bought'`,
+      [user.id]
+    );
+
+    let cheatSheet = cheatSheets[0] || null;
+    if (cheatSheet) {
+      const [customFields] = await pool.query(
+        'SELECT id, field_name, field_value FROM cheat_sheet_custom_fields WHERE cheat_sheet_id = ?',
+        [cheatSheet.id]
+      );
+      cheatSheet.custom_fields = customFields;
+    }
 
     res.json({
       ...user,
       interests: interests.map(i => i.interest_name),
-      cheat_sheet: cheatSheets[0] || null,
+      cheat_sheet: cheatSheet,
       stats: {
         wishes: wishCount[0].count || 0,
         views: wishCount[0].total_views || 0,
         boards: boardCount[0].count || 0,
-        gifts_received: 1
+        gifts_received: receivedCount[0].count || 0
       }
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// PUT /api/users/profile
+app.put('/api/users/profile', authenticateToken, async (req, res) => {
+  try {
+    const { first_name, last_name, username, birthday, location, bio, avatar_url } = req.body;
+    if (!first_name || !last_name || !username) {
+      return res.status(400).json({ error: 'First name, last name, and username are required' });
+    }
+    const [existing] = await pool.query(
+      'SELECT id FROM users WHERE username = ? AND id <> ?',
+      [username, req.user.id]
+    );
+    if (existing.length > 0) return res.status(409).json({ error: 'Username already exists' });
+
+    await pool.query(
+      `UPDATE users SET first_name = ?, last_name = ?, username = ?, birthday = ?, location = ?, bio = ?,
+        avatar_url = COALESCE(NULLIF(?, ''), avatar_url)
+       WHERE id = ?`,
+      [first_name, last_name, username, normalizeDate(birthday), location || null, bio || null, avatar_url || null, req.user.id]
+    );
+    res.json({ message: 'Profile updated successfully' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PUT /api/users/me/interests
+app.put('/api/users/me/interests', authenticateToken, async (req, res) => {
+  const connection = await pool.getConnection();
+  try {
+    const interests = Array.isArray(req.body.interests)
+      ? req.body.interests.map(value => String(value).trim()).filter(Boolean)
+      : [];
+
+    await connection.beginTransaction();
+    await connection.query('DELETE FROM user_interests WHERE user_id = ?', [req.user.id]);
+    for (const interest of [...new Set(interests)]) {
+      await connection.query(
+        'INSERT INTO user_interests (user_id, interest_name) VALUES (?, ?)',
+        [req.user.id, interest]
+      );
+    }
+    await connection.commit();
+    res.json({ message: 'Interests updated', interests });
+  } catch (err) {
+    await connection.rollback();
+    res.status(500).json({ error: err.message });
+  } finally {
+    connection.release();
+  }
+});
+
+// GET /api/users/me/cheatsheet
+app.get('/api/users/me/cheatsheet', authenticateToken, async (req, res) => {
+  try {
+    const [rows] = await pool.query('SELECT * FROM user_cheat_sheet WHERE user_id = ?', [req.user.id]);
+    if (rows.length === 0) return res.json(null);
+    const cheatSheet = rows[0];
+    const [customFields] = await pool.query('SELECT id, field_name, field_value FROM cheat_sheet_custom_fields WHERE cheat_sheet_id = ?', [cheatSheet.id]);
+    cheatSheet.custom_fields = customFields;
+    res.json(cheatSheet);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PUT /api/users/me/cheatsheet
+app.put('/api/users/me/cheatsheet', authenticateToken, async (req, res) => {
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const { shirt_size, shoe_size, shoe_size_unit, weight, height, favorite_colors, allergies, custom_fields } = req.body;
+    await connection.query(
+      `INSERT INTO user_cheat_sheet (user_id, shirt_size, shoe_size, shoe_size_unit, weight, height, favorite_colors, allergies)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE shirt_size = VALUES(shirt_size), shoe_size = VALUES(shoe_size),
+       shoe_size_unit = VALUES(shoe_size_unit), weight = VALUES(weight), height = VALUES(height),
+       favorite_colors = VALUES(favorite_colors), allergies = VALUES(allergies)`,
+      [req.user.id, shirt_size, shoe_size, shoe_size_unit, weight, height, favorite_colors, allergies]
+    );
+    const [cheatSheetRows] = await connection.query(
+      'SELECT id FROM user_cheat_sheet WHERE user_id = ?',
+      [req.user.id]
+    );
+    const cheatSheetId = cheatSheetRows[0].id;
+    await connection.query('DELETE FROM cheat_sheet_custom_fields WHERE cheat_sheet_id = ?', [cheatSheetId]);
+    if (Array.isArray(custom_fields)) {
+      for (const field of custom_fields) {
+        if (!field || !String(field.name || '').trim() || !String(field.value || '').trim()) continue;
+        await connection.query(
+          'INSERT INTO cheat_sheet_custom_fields (cheat_sheet_id, field_name, field_value) VALUES (?, ?, ?)',
+          [cheatSheetId, String(field.name).trim(), String(field.value).trim()]
+        );
+      }
+    }
+    await connection.commit();
+    res.json({ message: 'Cheat sheet updated' });
+  } catch (err) {
+    await connection.rollback();
+    res.status(500).json({ error: err.message });
+  } finally {
+    connection.release();
   }
 });
 
@@ -246,6 +441,7 @@ app.get('/api/boards', authenticateToken, async (req, res) => {
       [req.user.id]
     );
 
+    // Attach sample previews
     for (const board of boards) {
       const [images] = await pool.query(
         'SELECT image_url FROM wishes WHERE board_id = ? AND image_url IS NOT NULL LIMIT 3',
@@ -267,8 +463,10 @@ app.get('/api/boards/:id', async (req, res) => {
     if (boards.length === 0) return res.status(404).json({ error: 'Board not found' });
     const board = boards[0];
 
+    // Increment views
     await pool.query('UPDATE wishlist_boards SET views_count = views_count + 1 WHERE id = ?', [board.id]);
 
+    // Get Wishes
     const [wishes] = await pool.query(
       `SELECT w.*, c.name AS category_name
        FROM wishes w
@@ -278,6 +476,7 @@ app.get('/api/boards/:id', async (req, res) => {
       [board.id]
     );
 
+    // Attach details & activity status for each wish
     for (const wish of wishes) {
       const [details] = await pool.query('SELECT detail_name, detail_value FROM wish_details WHERE wish_id = ?', [wish.id]);
       wish.details = details;
@@ -302,13 +501,63 @@ app.get('/api/boards/:id', async (req, res) => {
 // POST /api/boards
 app.post('/api/boards', authenticateToken, async (req, res) => {
   try {
-    const { title, description } = req.body;
+    const { title, description, cover_image_url, occasion_date, visibility } = req.body;
     if (!title) return res.status(400).json({ error: 'Board title is required' });
     const [result] = await pool.query(
-      'INSERT INTO wishlist_boards (user_id, title, description) VALUES (?, ?, ?)',
-      [req.user.id, title, description || null]
+      `INSERT INTO wishlist_boards
+       (user_id, title, description, cover_image_url, occasion_date, visibility)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        req.user.id,
+        title,
+        description || null,
+        cover_image_url || null,
+        normalizeDate(occasion_date),
+        visibility === 'hidden' ? 'hidden' : 'link'
+      ]
     );
     res.status(201).json({ id: result.insertId, title, description });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// PUT /api/boards/:id
+app.put('/api/boards/:id', authenticateToken, async (req, res) => {
+  try {
+    const { title, description, cover_image_url, occasion_date, visibility } = req.body;
+    if (!title) return res.status(400).json({ error: 'Board title is required' });
+    const [result] = await pool.query(
+      `UPDATE wishlist_boards
+       SET title = ?, description = ?, cover_image_url = COALESCE(?, cover_image_url),
+           occasion_date = ?, visibility = ?
+       WHERE id = ? AND user_id = ?`,
+      [
+        title,
+        description || null,
+        cover_image_url || null,
+        normalizeDate(occasion_date),
+        visibility === 'hidden' ? 'hidden' : 'link',
+        req.params.id,
+        req.user.id
+      ]
+    );
+    if (result.affectedRows === 0) return res.status(404).json({ error: 'Board not found' });
+    res.json({ message: 'Board updated successfully' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// DELETE /api/boards/:id
+app.delete('/api/boards/:id', authenticateToken, async (req, res) => {
+  try {
+    const [result] = await pool.query(
+      'DELETE FROM wishlist_boards WHERE id = ? AND user_id = ?',
+      [req.params.id, req.user.id]
+    );
+    if (result.affectedRows === 0) return res.status(404).json({ error: 'Board not found' });
+    res.json({ message: 'Board deleted successfully' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -349,6 +598,43 @@ app.post('/api/categories', authenticateToken, async (req, res) => {
   }
 });
 
+// PUT /api/categories/:id
+app.put('/api/categories/:id', authenticateToken, async (req, res) => {
+  try {
+    const { name, color_hex } = req.body;
+    await pool.query(
+      'UPDATE categories SET name = ?, color_hex = ? WHERE id = ? AND user_id = ?',
+      [name, color_hex || '#5B50D6', req.params.id, req.user.id]
+    );
+    res.json({ message: 'Category updated' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// DELETE /api/categories/:id
+app.delete('/api/categories/:id', authenticateToken, async (req, res) => {
+  try {
+    const { reallocate_category_id } = req.body;
+    const categoryId = req.params.id;
+
+    if (reallocate_category_id) {
+      await pool.query('UPDATE wishes SET category_id = ? WHERE category_id = ?', [reallocate_category_id, categoryId]);
+    } else {
+      // Find Uncategorized default
+      const [defaultCat] = await pool.query('SELECT id FROM categories WHERE user_id = ? AND is_default = TRUE', [req.user.id]);
+      if (defaultCat.length > 0) {
+        await pool.query('UPDATE wishes SET category_id = ? WHERE category_id = ?', [defaultCat[0].id, categoryId]);
+      }
+    }
+
+    await pool.query('DELETE FROM categories WHERE id = ? AND user_id = ?', [categoryId, req.user.id]);
+    res.json({ message: 'Category deleted successfully' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ================= WISHES / GIFTS ENDPOINTS =================
 
 // POST /api/wishes
@@ -363,6 +649,14 @@ app.post('/api/wishes', authenticateToken, async (req, res) => {
 
     if (!board_id || !title) {
       return res.status(400).json({ error: 'Board ID and wish title are required' });
+    }
+    const [boardRows] = await connection.query(
+      'SELECT id FROM wishlist_boards WHERE id = ? AND user_id = ?',
+      [board_id, req.user.id]
+    );
+    if (boardRows.length === 0) {
+      await connection.rollback();
+      return res.status(403).json({ error: 'Board does not belong to the authenticated user' });
     }
 
     const [wishResult] = await connection.query(
@@ -418,6 +712,7 @@ app.get('/api/wishes/:id', async (req, res) => {
     if (wishes.length === 0) return res.status(404).json({ error: 'Wish not found' });
     const wish = wishes[0];
 
+    // Increment view count
     await pool.query('UPDATE wishes SET views_count = views_count + 1 WHERE id = ?', [wish.id]);
 
     const [details] = await pool.query('SELECT detail_name, detail_value FROM wish_details WHERE wish_id = ?', [wish.id]);
@@ -429,6 +724,57 @@ app.get('/api/wishes/:id', async (req, res) => {
     res.json(wish);
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// PUT /api/wishes/:id
+app.put('/api/wishes/:id', authenticateToken, async (req, res) => {
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const {
+      category_id, title, product_url, image_url, price, currency,
+      expected_date, priority, quantity, is_received, description, details
+    } = req.body;
+    if (!title) {
+      await connection.rollback();
+      return res.status(400).json({ error: 'Wish title is required' });
+    }
+    const [result] = await connection.query(
+      `UPDATE wishes w
+       JOIN wishlist_boards b ON b.id = w.board_id
+       SET w.category_id = ?, w.title = ?, w.product_url = ?, w.image_url = ?, w.price = ?,
+           w.currency = COALESCE(?, w.currency), w.expected_date = ?, w.priority = ?,
+           w.quantity = ?, w.is_received = ?, w.description = ?
+       WHERE w.id = ? AND b.user_id = ?`,
+      [
+        category_id || null, title, product_url || null, image_url || null,
+        price || 0, currency || null, expected_date || null, priority || 'Want it',
+        quantity || 1, is_received ? 1 : 0, description || null,
+        req.params.id, req.user.id
+      ]
+    );
+    if (result.affectedRows === 0) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Wish not found' });
+    }
+    if (Array.isArray(details)) {
+      await connection.query('DELETE FROM wish_details WHERE wish_id = ?', [req.params.id]);
+      for (const detail of details) {
+        if (!detail.name || !detail.value) continue;
+        await connection.query(
+          'INSERT INTO wish_details (wish_id, detail_name, detail_value) VALUES (?, ?, ?)',
+          [req.params.id, detail.name, detail.value]
+        );
+      }
+    }
+    await connection.commit();
+    res.json({ message: 'Wish updated successfully' });
+  } catch (err) {
+    await connection.rollback();
+    res.status(500).json({ error: err.message });
+  } finally {
+    connection.release();
   }
 });
 
@@ -465,7 +811,13 @@ app.post('/api/wishes/:id/buy', async (req, res) => {
 // DELETE /api/wishes/:id
 app.delete('/api/wishes/:id', authenticateToken, async (req, res) => {
   try {
-    await pool.query('DELETE FROM wishes WHERE id = ?', [req.params.id]);
+    const [result] = await pool.query(
+      `DELETE w FROM wishes w
+       JOIN wishlist_boards b ON b.id = w.board_id
+       WHERE w.id = ? AND b.user_id = ?`,
+      [req.params.id, req.user.id]
+    );
+    if (result.affectedRows === 0) return res.status(404).json({ error: 'Wish not found' });
     res.json({ message: 'Wish deleted successfully' });
   } catch (err) {
     res.status(500).json({ error: err.message });
