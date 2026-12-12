@@ -577,7 +577,10 @@ app.get('/api/categories', authenticateToken, async (req, res) => {
        ORDER BY c.display_order ASC`,
       [req.user.id]
     );
-    res.json(categories);
+    res.json(categories.map(category => ({
+      ...category,
+      is_default: Boolean(category.is_default)
+    })));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -614,24 +617,73 @@ app.put('/api/categories/:id', authenticateToken, async (req, res) => {
 
 // DELETE /api/categories/:id
 app.delete('/api/categories/:id', authenticateToken, async (req, res) => {
+  const connection = await pool.getConnection();
   try {
     const { reallocate_category_id } = req.body;
-    const categoryId = req.params.id;
-
-    if (reallocate_category_id) {
-      await pool.query('UPDATE wishes SET category_id = ? WHERE category_id = ?', [reallocate_category_id, categoryId]);
-    } else {
-      // Find Uncategorized default
-      const [defaultCat] = await pool.query('SELECT id FROM categories WHERE user_id = ? AND is_default = TRUE', [req.user.id]);
-      if (defaultCat.length > 0) {
-        await pool.query('UPDATE wishes SET category_id = ? WHERE category_id = ?', [defaultCat[0].id, categoryId]);
-      }
+    const categoryId = Number(req.params.id);
+    if (!Number.isInteger(categoryId) || categoryId < 1) {
+      return res.status(400).json({ error: 'Invalid category ID' });
     }
 
-    await pool.query('DELETE FROM categories WHERE id = ? AND user_id = ?', [categoryId, req.user.id]);
+    await connection.beginTransaction();
+    const [categories] = await connection.query(
+      'SELECT id, is_default FROM categories WHERE id = ? AND user_id = ? FOR UPDATE',
+      [categoryId, req.user.id]
+    );
+    if (categories.length === 0) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Category not found for this user' });
+    }
+
+    let targetCategoryId = reallocate_category_id ? Number(reallocate_category_id) : null;
+    if (targetCategoryId !== null) {
+      if (!Number.isInteger(targetCategoryId) || targetCategoryId === categoryId) {
+        await connection.rollback();
+        return res.status(400).json({ error: 'Choose a different valid category for the wishes' });
+      }
+      const [targets] = await connection.query(
+        'SELECT id FROM categories WHERE id = ? AND user_id = ?',
+        [targetCategoryId, req.user.id]
+      );
+      if (targets.length === 0) {
+        await connection.rollback();
+        return res.status(403).json({ error: 'You can only move wishes to one of your own categories' });
+      }
+    } else {
+      const [defaultCategories] = await connection.query(
+        'SELECT id FROM categories WHERE user_id = ? AND is_default = TRUE AND id <> ? LIMIT 1',
+        [req.user.id, categoryId]
+      );
+      if (defaultCategories.length > 0) targetCategoryId = defaultCategories[0].id;
+    }
+
+    if (targetCategoryId !== null) {
+      await connection.query(
+        `UPDATE wishes w
+         JOIN wishlist_boards b ON b.id = w.board_id
+         SET w.category_id = ?
+         WHERE w.category_id = ? AND b.user_id = ?`,
+        [targetCategoryId, categoryId, req.user.id]
+      );
+    }
+
+    const [deleteResult] = await connection.query(
+      'DELETE FROM categories WHERE id = ? AND user_id = ?',
+      [categoryId, req.user.id]
+    );
+    if (deleteResult.affectedRows !== 1) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'Category not found for this user' });
+    }
+
+    await connection.commit();
     res.json({ message: 'Category deleted successfully' });
   } catch (err) {
+    await connection.rollback();
+    console.error('Category deletion failed:', err);
     res.status(500).json({ error: err.message });
+  } finally {
+    connection.release();
   }
 });
 
