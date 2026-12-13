@@ -914,14 +914,22 @@ app.put('/api/wishes/:id', authenticateToken, async (req, res) => {
 // POST /api/wishes/:id/plan (Guest planning to buy)
 app.post('/api/wishes/:id/plan', async (req, res) => {
   try {
-    const { guest_identifier, planned_date, planned_time, remind_me } = req.body;
+    const wishId = Number(req.params.id);
+    if (!Number.isInteger(wishId) || wishId < 1) {
+      return res.status(400).json({ error: 'Invalid wish ID' });
+    }
+
+    const { guest_identifier, planned_date, planned_time, remind_me } = req.body || {};
+    const remindMe = remind_me === true || remind_me === 1 || remind_me === '1' ||
+      (typeof remind_me === 'string' && remind_me.toLowerCase() === 'true');
     await pool.query(
       `INSERT INTO wish_activity (wish_id, guest_identifier, action_type, planned_date, planned_time, remind_me)
        VALUES (?, ?, 'planning', ?, ?, ?)`,
-      [req.params.id, guest_identifier || 'guest_anon', planned_date || null, planned_time || null, remind_me || false]
+      [wishId, guest_identifier || 'guest_anon', planned_date || null, planned_time || null, remindMe ? 1 : 0]
     );
     res.json({ message: 'Marked as planning to buy' });
   } catch (err) {
+    console.error('Failed to save guest planning activity:', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -929,14 +937,22 @@ app.post('/api/wishes/:id/plan', async (req, res) => {
 // POST /api/wishes/:id/buy (Guest marking as bought)
 app.post('/api/wishes/:id/buy', async (req, res) => {
   try {
-    const { guest_identifier, bought_date, bought_time, remind_me } = req.body;
+    const wishId = Number(req.params.id);
+    if (!Number.isInteger(wishId) || wishId < 1) {
+      return res.status(400).json({ error: 'Invalid wish ID' });
+    }
+
+    const { guest_identifier, bought_date, bought_time, remind_me } = req.body || {};
+    const remindMe = remind_me === true || remind_me === 1 || remind_me === '1' ||
+      (typeof remind_me === 'string' && remind_me.toLowerCase() === 'true');
     await pool.query(
       `INSERT INTO wish_activity (wish_id, guest_identifier, action_type, bought_date, bought_time, remind_me)
        VALUES (?, ?, 'bought', ?, ?, ?)`,
-      [req.params.id, guest_identifier || 'guest_anon', bought_date || null, bought_time || null, remind_me || false]
+      [wishId, guest_identifier || 'guest_anon', bought_date || null, bought_time || null, remindMe ? 1 : 0]
     );
     res.json({ message: 'Marked as bought' });
   } catch (err) {
+    console.error('Failed to save guest bought activity:', err);
     res.status(500).json({ error: err.message });
   }
 });
