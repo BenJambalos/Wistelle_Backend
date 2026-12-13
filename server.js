@@ -322,6 +322,36 @@ app.get('/api/users/:username', async (req, res) => {
   }
 });
 
+// GET /api/users/:username/boards (Public boards of specified user for Guest view)
+app.get('/api/users/:username/boards', async (req, res) => {
+  try {
+    const { username } = req.params;
+    const [users] = await pool.query('SELECT id FROM users WHERE username = ?', [username]);
+    if (users.length === 0) return res.status(404).json({ error: 'User not found' });
+    const userId = users[0].id;
+    const [boards] = await pool.query(
+      `SELECT b.*, COUNT(w.id) AS item_count
+       FROM wishlist_boards b
+       LEFT JOIN wishes w ON b.id = w.board_id
+       WHERE b.user_id = ? AND b.visibility <> 'hidden'
+       GROUP BY b.id
+       ORDER BY b.created_at DESC`,
+      [userId]
+    );
+
+    for (const board of boards) {
+      const [images] = await pool.query(
+        'SELECT image_url FROM wishes WHERE board_id = ? AND image_url IS NOT NULL LIMIT 3',
+        [board.id]
+      );
+      board.preview_images = images.map(i => i.image_url);
+    }
+    res.json(boards);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // PUT /api/users/profile
 app.put('/api/users/profile', authenticateToken, async (req, res) => {
   try {
