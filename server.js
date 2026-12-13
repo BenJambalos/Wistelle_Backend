@@ -341,10 +341,16 @@ app.get('/api/users/:username/boards', async (req, res) => {
 
     for (const board of boards) {
       const [images] = await pool.query(
-        'SELECT image_url FROM wishes WHERE board_id = ? AND image_url IS NOT NULL LIMIT 3',
+        'SELECT image_url, product_url FROM wishes WHERE board_id = ? LIMIT 3',
         [board.id]
       );
-      board.preview_images = images.map(i => i.image_url);
+      board.preview_items = images.map(i => ({
+        image_url: i.image_url || null,
+        product_url: i.product_url || null
+      }));
+      board.preview_images = board.preview_items
+        .map(i => i.image_url)
+        .filter(Boolean);
     }
     res.json(boards);
   } catch (err) {
@@ -474,10 +480,16 @@ app.get('/api/boards', authenticateToken, async (req, res) => {
     // Attach sample previews
     for (const board of boards) {
       const [images] = await pool.query(
-        'SELECT image_url FROM wishes WHERE board_id = ? AND image_url IS NOT NULL LIMIT 3',
+        'SELECT image_url, product_url FROM wishes WHERE board_id = ? LIMIT 3',
         [board.id]
       );
-      board.preview_images = images.map(i => i.image_url);
+      board.preview_items = images.map(i => ({
+        image_url: i.image_url || null,
+        product_url: i.product_url || null
+      }));
+      board.preview_images = board.preview_items
+        .map(i => i.image_url)
+        .filter(Boolean);
     }
 
     res.json(boards);
@@ -800,7 +812,7 @@ app.post('/api/wishes', authenticateToken, async (req, res) => {
         category_id || null,
         title,
         product_url || null,
-        image_url || 'https://images.unsplash.com/photo-1549298916-b41d501d3772',
+        image_url || null,
         price || 0.00,
         normalizeDate(expected_date),
         priority || 'Want it',
