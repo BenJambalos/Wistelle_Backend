@@ -8,6 +8,7 @@ require('dotenv').config();
 const app = express();
 const PORT = process.env.PORT || 3000;
 const JWT_SECRET = process.env.JWT_SECRET || 'wishtelle_jwt_secret_key_2026';
+const normalizeEmail = (value) => String(value || '').trim().toLowerCase();
 
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
@@ -81,9 +82,10 @@ app.post('/api/auth/register', async (req, res) => {
     await connection.beginTransaction();
 
     const {
-      first_name, last_name, email, password, username, birthday, location, bio,
+      first_name, last_name, password, username, birthday, location, bio,
       interests, cheat_sheet
     } = req.body;
+    const email = normalizeEmail(req.body.email);
 
     if (!first_name || !last_name || !email || !password || !username) {
       return res.status(400).json({ error: 'Missing required account fields' });
@@ -183,7 +185,8 @@ app.post('/api/auth/register', async (req, res) => {
 // POST /api/auth/login
 app.post('/api/auth/login', async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const email = normalizeEmail(req.body.email);
+    const { password } = req.body;
     if (!email || !password) {
       return res.status(400).json({ error: 'Email and password required' });
     }
